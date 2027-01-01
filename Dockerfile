@@ -11,11 +11,10 @@ COPY . .
 
 RUN python -m prisma generate
 
-# SQLite file lives in its own directory so that a volume can keep it
-ENV DATABASE_URL="file:/app/data/nexus.db"
-
+# DATABASE_URL (PostgreSQL) and API_KEY are provided at run time
+ENV PORT=8000
 EXPOSE 8000
 
 # Create or update the tables on start. Without --accept-data-loss, "db push"
 # aborts instead of applying a change that would destroy data.
-CMD ["sh", "-c", "python -m prisma db push --skip-generate && exec uvicorn main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "python -m prisma db push --skip-generate && exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

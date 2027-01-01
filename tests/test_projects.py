@@ -145,3 +145,27 @@ def test_delete_project(client):
 
 def test_id_out_of_range(client):
     assert client.get("/projects/99999999999999999999").status_code == 422
+
+
+def test_list_order_survives_update(client):
+    first = create(client, "First")
+    second = create(client, "Second")
+
+    changed = client.patch(f"/projects/{first['id']}", json={"status": "archived"}).json()
+
+    assert client.get("/projects").json() == [changed, second]
+
+
+@pytest.mark.parametrize("field", ["name", "description", "status"])
+def test_nul_character_rejected(client, field):
+    created = create(client)
+    body = {field: "a\x00b"}
+
+    assert client.patch(f"/projects/{created['id']}", json=body).status_code == 422
+    if field != "status":
+        assert client.post("/projects", json={"name": "Other", **body}).status_code == 422
+    assert client.get("/projects").json() == [created]
+
+
+def test_id_below_range(client):
+    assert client.get("/projects/-99999999999").status_code == 422

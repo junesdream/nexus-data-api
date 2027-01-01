@@ -15,8 +15,18 @@ from contextlib import asynccontextmanager
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nexus-api")
 
+# Neon suspends after 5 idle minutes and drops open connections, so idle ones are
+# discarded before that; waking up can take longer than the default connect timeout
+def with_connection_defaults(url: str) -> str:
+    """Add connection settings to the database URL, keeping any that are already set."""
+    for name, value in (("max_idle_connection_lifetime", 240), ("connect_timeout", 15)):
+        if f"{name}=" not in url:
+            url += f"{'&' if '?' in url else '?'}{name}={value}"
+    return url
+
 # initialize DB client and API app
-db = Prisma()
+database_url = os.environ.get("DATABASE_URL")
+db = Prisma(datasource={"url": with_connection_defaults(database_url)}) if database_url else Prisma()
 
 # manage DB connection lifecycle (startup / shutdown)
 @asynccontextmanager
@@ -55,18 +65,21 @@ projects = APIRouter(
     dependencies=[Security(APIKeyHeader(name="X-API-Key", auto_error=False))],
 )
 
+# PostgreSQL cannot store the NUL character
+NO_NUL = r"^[^\x00]*$"
+
 # request schema for creating a project (input validation)
 class ProjectCreate(BaseModel):
     """Data model for creating a new project."""
-    name: str = Field(..., min_length=1, description="The unique name of the project")
-    description: Optional[str] = Field(None, description="Optional project details")
+    name: str = Field(..., min_length=1, pattern=NO_NUL, description="The unique name of the project")
+    description: Optional[str] = Field(None, pattern=NO_NUL, description="Optional project details")
 
 # request schema for partial updates: only fields that were sent are changed
 class ProjectUpdate(BaseModel):
     """Data model for updating a project."""
-    name: Optional[str] = Field(None, min_length=1)
-    description: Optional[str] = None
-    status: Optional[str] = Field(None, min_length=1)
+    name: Optional[str] = Field(None, min_length=1, pattern=NO_NUL)
+    description: Optional[str] = Field(None, pattern=NO_NUL)
+    status: Optional[str] = Field(None, min_length=1, pattern=NO_NUL)
 
     # name and status may be left out, but the database does not allow null
     @field_validator("name", "status")
@@ -85,8 +98,8 @@ class ProjectResponse(BaseModel):
     status: str
     createdAt: datetime
 
-# the upper bound is the largest value of a Prisma Int
-ProjectId = Annotated[int, Path(le=2**31 - 1)]
+# the bounds of a Prisma Int
+ProjectId = Annotated[int, Path(ge=-(2**31), le=2**31 - 1)]
 
 def not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="Project not found")
@@ -97,7 +110,7 @@ def name_taken() -> HTTPException:
 # fetch all projects from DB
 @projects.get("/projects", response_model=List[ProjectResponse])
 async def get_projects():
-    found = await db.project.find_many()
+    found = await db.project.find_many(order={'id': 'asc'})
     return [p.model_dump() for p in found]
 
 # create new project entry in DB

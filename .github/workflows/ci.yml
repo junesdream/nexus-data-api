@@ -10,6 +10,24 @@ jobs:
   build:
     runs-on: ubuntu-latest
 
+    # throwaway database for this run, reachable only inside the runner
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: nexus_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nexus_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/nexus_test
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
@@ -40,7 +58,7 @@ jobs:
 
     - name: Smoke test
       env:
-        DATABASE_URL: file:${{ runner.temp }}/smoke.db
+        DATABASE_URL: postgresql://postgres@127.0.0.1:5432/nexus_test
       run: |
         python -m prisma db push --skip-generate --schema=prisma/schema.prisma
 

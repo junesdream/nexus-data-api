@@ -1,6 +1,6 @@
 # 🤖 nexus-data-api
 
-A small HTTP API built with FastAPI and Prisma Client Python that **creates, reads, updates and deletes projects** in a SQLite database. The project endpoints require an API key.
+A small HTTP API built with FastAPI and Prisma Client Python that **creates, reads, updates and deletes projects** in a PostgreSQL database. The project endpoints require an API key.
 
 [![Python CI](https://github.com/junesdream/nexus-data-api/actions/workflows/ci.yml/badge.svg)](https://github.com/junesdream/nexus-data-api/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11-blue)
@@ -13,7 +13,7 @@ A small HTTP API built with FastAPI and Prisma Client Python that **creates, rea
 
 - 🐍 Python 3.11 (same as the `Dockerfile` and CI)
 - 🚀 FastAPI
-- 🔷 Prisma Client Python with SQLite
+- 🔷 Prisma Client Python with PostgreSQL
 - 🦄 Uvicorn
 - ✅ Pydantic
 
@@ -29,17 +29,22 @@ pip install -r requirements.txt
 ```
 
 ### 2. Create the database
-The database path is read from `DATABASE_URL`. Create a `.env` file in the project root; relative paths are resolved from the `prisma/` folder:
+Start a local PostgreSQL in Docker. It has no password and only listens on your own machine:
+```bash
+docker run -d --name nexus-postgres -p 127.0.0.1:5433:5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=nexus postgres:17-alpine
+docker exec nexus-postgres sh -c 'until pg_isready -h 127.0.0.1; do sleep 1; done'
 ```
-DATABASE_URL="file:./dev.db"
+
+The database is read from `DATABASE_URL`. Put it into a `.env` file in the project root:
+```
+DATABASE_URL="postgresql://postgres@127.0.0.1:5433/nexus"
 ```
 
 Create the tables and generate the Prisma client:
 ```bash
 prisma db push
 ```
-
-For a database created before `name` became unique, see [Upgrading an existing database](#upgrading-an-existing-database).
 
 ### 3. Set the API key
 The app reads the key from the environment variable `API_KEY` and does not start if it is unset or empty. Generate one and keep it out of the code and out of Git:
@@ -58,32 +63,32 @@ The API then listens on `http://localhost:8000`.
 
 ## 📦 Docker
 
+With the local database from above:
 ```bash
 docker build -t nexus-data-api .
-docker run -p 8000:8000 -e API_KEY -v nexus-data:/app/data nexus-data-api
+docker run -p 8000:8000 -e API_KEY \
+  -e DATABASE_URL="postgresql://postgres@host.docker.internal:5433/nexus" nexus-data-api
 ```
 
-`-e API_KEY` passes the variable from your shell into the container. Without it the container exits.
+`-e API_KEY` passes the variable from your shell into the container. On Linux, add `--add-host=host.docker.internal:host-gateway`.
 
-The container creates or updates the tables on start. If a schema change would drop data, it exits with an error instead. The database is stored at `file:/app/data/nexus.db`; override it with `-e DATABASE_URL=file:/path/to/file.db` and mount a volume at that directory.
+The app listens on `PORT` (default `8000`). On start the container creates or updates the tables. If a schema change would drop data, it exits with an error instead.
 
-### Upgrading an existing database
+---
 
-`name` is now unique. Prisma does not add a unique constraint without confirmation, so a container with a database from an earlier version **exits on start, even if all names are unique**. A local `prisma db push` stops the same way.
+## ☁️ Deploy for free: Render and Neon
 
-Back up the database, then confirm once. For Docker:
-```bash
-docker run --rm -v nexus-data:/app/data nexus-data-api \
-  python -m prisma db push --skip-generate --accept-data-loss
-```
-Locally:
-```bash
-prisma db push --accept-data-loss
-```
+1. In [Neon](https://neon.com), create a project on the Free plan in the Frankfurt region. Copy the **direct** connection string (connection pooling off). The app adds `connect_timeout=15` and `max_idle_connection_lifetime=240` to it, unless you set them yourself.
+2. Push this repository to GitHub.
+3. In [Render](https://render.com), choose **New > Blueprint** and select the repository. `render.yaml` defines a free Docker web service in Frankfurt with `/health` as health check.
+4. Enter `DATABASE_URL` (from Neon) and `API_KEY` (for example from `openssl rand -hex 32`) when Render asks. They are marked `sync: false`, so they are never stored in the repository.
 
-If the database contains duplicate names, this fails with `UNIQUE constraint failed: Project.name` and keeps all rows. Rename or remove the duplicates first. `--accept-data-loss` also confirms any other pending schema change, so only use it for this upgrade.
+Limits of the free plans (check the current terms):
 
-Until the upgrade has run, a locally started API does **not** reject duplicate names.
+- Render stops the service after 15 minutes without requests; the next request takes about a minute. Free instance hours are limited to 750 per month and workspace.
+- Neon suspends the database after 5 minutes without queries and wakes it on the next one. The app discards connections that were idle for 4 minutes, so the suspension does not break the next request. A database restart while connections are in use can still cause a single `500`. Storage and compute hours are limited.
+
+Data from an older SQLite database (`prisma/dev.db`) is not transferred.
 
 ---
 
@@ -125,7 +130,7 @@ curl -H "X-API-Key: $API_KEY" http://localhost:8000/projects
 ```
 
 - Always returns every project. There is no pagination, filtering or sorting; query parameters such as `?limit=1` are ignored.
-- The query does not specify an order.
+- Projects are sorted by `id`.
 
 ### `POST /projects`: create a project
 
@@ -161,6 +166,7 @@ curl -X POST -H "X-API-Key: $API_KEY" http://localhost:8000/projects \
 
 - `422` is also returned for a missing or non-string `name`, malformed JSON, and a body sent without `Content-Type: application/json`.
 - A name that already exists returns `409` with `{"detail":"Project name already exists"}`. The comparison is case-sensitive.
+- The NUL character (`\u0000`) is rejected with `422` in all text fields, as PostgreSQL cannot store it.
 - A name made only of spaces is accepted. A 100,000-character name is accepted too.
 - Unknown or read-only fields (`id`, `status`) are silently ignored.
 - If the database write fails for another reason, the response is `500` with `{"detail":"Database Error"}`. A failing `GET` returns a plain-text `500 Internal Server Error`.
@@ -198,7 +204,7 @@ curl -X DELETE -H "X-API-Key: $API_KEY" http://localhost:8000/projects/1
 
 ### Errors for `/projects/{id}`
 
-An unknown ID returns `404` with `{"detail":"Project not found"}`. An ID that is not an integer, or is larger than 2147483647, returns `422`.
+An unknown ID returns `404` with `{"detail":"Project not found"}`. An ID that is not an integer, or is outside -2147483648 to 2147483647, returns `422`.
 
 ### Generated documentation
 
@@ -225,12 +231,13 @@ Browser views: `http://localhost:8000/docs` and `http://localhost:8000/redoc`.
 
 ```bash
 pip install -r requirements-dev.txt
+docker exec nexus-postgres createdb -U postgres nexus_test
 python -m pytest
 ```
 
-Run this after `prisma generate` (or `prisma db push`). Each test uses its own temporary database.
+Run this after `prisma generate` (or `prisma db push`). The tests use `TEST_DATABASE_URL` (default `postgresql://postgres@127.0.0.1:5433/nexus_test`) and ignore `DATABASE_URL`. **They delete all projects** before each test, so they only accept a local database whose name ends in `_test`.
 
-The GitHub Actions workflow installs dependencies, generates the Prisma client, runs a flake8 check for syntax errors and undefined names, runs the tests, and smoke-tests a started server with a random key. It needs no repository secret and does not deploy anything.
+The GitHub Actions workflow starts a PostgreSQL service, installs dependencies, generates the Prisma client, runs a flake8 check for syntax errors and undefined names, runs the tests, and smoke-tests a started server with a random key. It needs no repository secret and does not deploy anything.
 
 ---
 
@@ -264,7 +271,7 @@ AI Systems • Software Development • Electronic Music
 - Unique names
 - API key protection for `/projects`, health check
 - `/docs`, `/redoc`, `/openapi.json`
-- SQLite persistence in Docker across container re-creation
+- PostgreSQL storage, deployable with `render.yaml`
 
 ## ❌ Missing
 

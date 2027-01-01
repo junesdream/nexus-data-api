@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: nexus-data-api
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    envVars:
+      # entered in the Render dashboard, never stored in the repository
+      - key: DATABASE_URL
+        sync: false
+      - key: API_KEY
+        sync: false
