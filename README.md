@@ -1,6 +1,6 @@
 # 🤖 nexus-data-api
 
-A small HTTP API built with FastAPI and Prisma Client Python that **creates and lists projects** in a SQLite database. It has two endpoints; there is no update, delete or authentication.
+A small HTTP API built with FastAPI and Prisma Client Python that **creates, reads, updates and deletes projects** in a SQLite database. There is no authentication.
 
 [![Python CI](https://github.com/junesdream/nexus-data-api/actions/workflows/ci.yml/badge.svg)](https://github.com/junesdream/nexus-data-api/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11-blue)
@@ -39,6 +39,8 @@ Create the tables and generate the Prisma client:
 prisma db push
 ```
 
+For a database created before `name` became unique, see [Upgrading an existing database](#upgrading-an-existing-database).
+
 ### 3. Start the application
 ```bash
 uvicorn main:app --reload
@@ -55,6 +57,24 @@ docker run -p 8000:8000 -v nexus-data:/app/data nexus-data-api
 
 The container creates or updates the tables on start. If a schema change would drop data, it exits with an error instead. The database is stored at `file:/app/data/nexus.db`; override it with `-e DATABASE_URL=file:/path/to/file.db` and mount a volume at that directory.
 
+### Upgrading an existing database
+
+`name` is now unique. Prisma does not add a unique constraint without confirmation, so a container with a database from an earlier version **exits on start, even if all names are unique**. A local `prisma db push` stops the same way.
+
+Back up the database, then confirm once. For Docker:
+```bash
+docker run --rm -v nexus-data:/app/data nexus-data-api \
+  python -m prisma db push --skip-generate --accept-data-loss
+```
+Locally:
+```bash
+prisma db push --accept-data-loss
+```
+
+If the database contains duplicate names, this fails with `UNIQUE constraint failed: Project.name` and keeps all rows. Rename or remove the duplicates first. `--accept-data-loss` also confirms any other pending schema change, so only use it for this upgrade.
+
+Until the upgrade has run, a locally started API does **not** reject duplicate names.
+
 ---
 
 ## 📡 Endpoints
@@ -64,9 +84,9 @@ A project has these fields:
 | Field | Type | Set by |
 |---|---|---|
 | `id` | integer | database (auto-increment) |
-| `name` | string | client, required, at least 1 character |
+| `name` | string | client, required, at least 1 character, unique |
 | `description` | string or `null` | client, optional |
-| `status` | string | always `"active"`; the API cannot change it |
+| `status` | string | `"active"` on creation; any non-empty string via `PATCH` |
 | `createdAt` | timestamp (UTC) | database |
 
 ### `GET /projects`: list all projects
@@ -77,7 +97,7 @@ curl http://localhost:8000/projects
 
 `200 OK`, an empty database returns `[]`:
 ```json
-[{"id":1,"name":"Nexus","description":"Data API","status":"active","createdAt":"2027-01-01T01:36:46.640000+00:00"}]
+[{"id":1,"name":"Nexus","description":"Data API","status":"active","createdAt":"2027-01-01T01:36:46.640000Z"}]
 ```
 
 - Always returns every project. There is no pagination, filtering or sorting; query parameters such as `?limit=1` are ignored.
@@ -91,7 +111,7 @@ curl -X POST http://localhost:8000/projects \
   -d '{"name": "Nexus", "description": "Data API"}'
 ```
 
-`200 OK` (not `201`):
+`201 Created`:
 ```json
 {"id":1,"name":"Nexus","description":"Data API","status":"active","createdAt":"2027-01-01T01:36:46.640000Z"}
 ```
@@ -116,15 +136,49 @@ curl -X POST http://localhost:8000/projects \
 ```
 
 - `422` is also returned for a missing or non-string `name`, malformed JSON, and a body sent without `Content-Type: application/json`.
-- Names are **not unique**: posting the same name twice creates two projects.
+- A name that already exists returns `409` with `{"detail":"Project name already exists"}`. The comparison is case-sensitive.
 - A name made only of spaces is accepted. A 100,000-character name is accepted too.
 - Unknown or read-only fields (`id`, `status`) are silently ignored.
-- If the database write fails, the response is `500` with `{"detail":"Database Error"}`. A failing `GET` returns a plain-text `500 Internal Server Error`.
-- `createdAt` ends in `Z` here but in `+00:00` in `GET /projects`. Both mean UTC.
+- If the database write fails for another reason, the response is `500` with `{"detail":"Database Error"}`. A failing `GET` returns a plain-text `500 Internal Server Error`.
+
+### `GET /projects/{id}`: read one project
+
+```bash
+curl http://localhost:8000/projects/1
+```
+
+`200 OK` with the project.
+
+### `PATCH /projects/{id}`: change a project
+
+```bash
+curl -X PATCH http://localhost:8000/projects/1 \
+  -H "Content-Type: application/json" \
+  -d '{"status": "archived"}'
+```
+
+`200 OK` with the updated project.
+
+- `name`, `description` and `status` can be changed. Fields you leave out stay as they are; other fields are ignored.
+- `"description": null` clears the description.
+- An empty or `null` `name` or `status` returns `422`.
+- A name used by another project returns `409`.
+
+### `DELETE /projects/{id}`: delete a project
+
+```bash
+curl -X DELETE http://localhost:8000/projects/1
+```
+
+`204 No Content` with an empty body.
+
+### Errors for `/projects/{id}`
+
+An unknown ID returns `404` with `{"detail":"Project not found"}`. An ID that is not an integer, or is larger than 2147483647, returns `422`.
 
 ### Generated documentation
 
-FastAPI serves these automatically. The response schemas are empty because the endpoints declare no response model.
+FastAPI serves these automatically.
 
 ```bash
 curl http://localhost:8000/openapi.json
@@ -136,9 +190,8 @@ Browser views: `http://localhost:8000/docs` and `http://localhost:8000/redoc`.
 
 ## 🚫 What the API cannot do
 
-- Read, update or delete a single project: `/projects/1` returns `404`.
 - `PUT` or `DELETE` on `/projects` returns `405`.
-- No authentication: anyone who can reach the port can read and create projects.
+- No authentication: anyone who can reach the port can read, change and delete projects.
 - No CORS headers, so browser apps on another origin cannot call it.
 - No health check endpoint (`/health` and `/` return `404`).
 
@@ -147,13 +200,13 @@ Browser views: `http://localhost:8000/docs` and `http://localhost:8000/redoc`.
 ## 🧪 Tests and CI
 
 ```bash
-pip install pytest httpx
+pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-Run this after `prisma db push`. Each test uses its own temporary database. **Current result: 3 pass, 2 fail.** The failing tests compare the `POST` response with the `GET` response and trip over the `Z` / `+00:00` difference described above.
+Run this after `prisma generate` (or `prisma db push`). Each test uses its own temporary database.
 
-The GitHub Actions workflow installs dependencies, generates the Prisma client and runs a flake8 check for syntax errors and undefined names. It does not run the tests or deploy anything.
+The GitHub Actions workflow installs dependencies, generates the Prisma client, runs a flake8 check for syntax errors and undefined names, and runs the tests. It does not deploy anything.
 
 ---
 
@@ -183,19 +236,15 @@ AI Systems • Software Development • Electronic Music
 
 ## ✅ Works
 
-- `GET /projects` and `POST /projects`, including input validation
+- Create, list, read, update and delete projects, including input validation
+- Unique names
 - `/docs`, `/redoc`, `/openapi.json`
 - SQLite persistence in Docker across container re-creation
-- Custom `DATABASE_URL` in Docker
-- Container refuses a schema change that would drop data
 
 ## ❌ Missing
 
-- Get one, update and delete a project
-- Changing `status`
 - Pagination, filtering, sorting
-- Unique or trimmed names, length limits
+- Trimmed names, length limits, a fixed set of `status` values
 - Authentication, CORS, health check
-- Response models and a consistent timestamp format
-- Two passing tests (see above); `pytest` and `httpx` in the requirements; tests in CI
+- Migrations (schema changes are applied with `db push`)
 - Pinned dependency versions
