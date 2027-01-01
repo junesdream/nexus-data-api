@@ -1,5 +1,6 @@
 """Test setup: every test runs against its own throwaway SQLite file, never dev.db."""
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -30,11 +31,19 @@ def template_db(tmp_path_factory):
 
 
 @pytest.fixture
-def client(template_db, tmp_path, monkeypatch):
+def api_key(monkeypatch):
+    """A fresh random key per test, so no key is ever written down."""
+    key = secrets.token_hex(32)
+    monkeypatch.setenv("API_KEY", key)
+    return key
+
+
+@pytest.fixture
+def client(template_db, tmp_path, monkeypatch, api_key):
     db_file = tmp_path / "test.db"
     shutil.copy(template_db, db_file)
     monkeypatch.setattr(main, "db", Prisma(datasource={"url": f"file:{db_file}"}))
 
     # The context manager runs the app lifespan (connect / disconnect).
-    with TestClient(main.app) as test_client:
+    with TestClient(main.app, headers={"X-API-Key": api_key}) as test_client:
         yield test_client

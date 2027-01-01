@@ -1,6 +1,10 @@
 import logging
+import os
+import secrets
 from datetime import datetime
-from fastapi import FastAPI, HTTPException, Path
+from fastapi import APIRouter, FastAPI, HTTPException, Path, Request, Security
+from fastapi.routing import APIRoute
+from fastapi.security import APIKeyHeader
 from prisma import Prisma
 from prisma.errors import UniqueViolationError
 from pydantic import BaseModel, Field, field_validator
@@ -17,6 +21,11 @@ db = Prisma()
 # manage DB connection lifecycle (startup / shutdown)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # refuse to start without a key, so the API can never run unprotected
+    api_key = os.environ.get("API_KEY")
+    if not api_key:
+        raise RuntimeError("API_KEY is not set")
+    app.state.api_key = api_key
     logger.info("Connecting to DB...")
     await db.connect()
     yield
@@ -24,6 +33,27 @@ async def lifespan(app: FastAPI):
     await db.disconnect()
 # initialize DB client and API app
 app = FastAPI(lifespan=lifespan)
+
+# checks the key before the request body is read, so that a request
+# without a valid key always gets 401, even if its body is broken
+class ApiKeyRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def check_key_first(request: Request):
+            # header values arrive latin-1 decoded; compare the raw bytes in constant time
+            sent = request.headers.get("X-API-Key", "").encode("latin-1")
+            if not secrets.compare_digest(sent, request.app.state.api_key.encode()):
+                raise HTTPException(status_code=401, detail="Invalid or missing API key")
+            return await handler(request)
+
+        return check_key_first
+
+# all project endpoints belong to this router; Security() only documents the header in /docs
+projects = APIRouter(
+    route_class=ApiKeyRoute,
+    dependencies=[Security(APIKeyHeader(name="X-API-Key", auto_error=False))],
+)
 
 # request schema for creating a project (input validation)
 class ProjectCreate(BaseModel):
@@ -65,13 +95,13 @@ def name_taken() -> HTTPException:
     return HTTPException(status_code=409, detail="Project name already exists")
 
 # fetch all projects from DB
-@app.get("/projects", response_model=List[ProjectResponse])
+@projects.get("/projects", response_model=List[ProjectResponse])
 async def get_projects():
-    projects = await db.project.find_many()
-    return [p.model_dump() for p in projects]
+    found = await db.project.find_many()
+    return [p.model_dump() for p in found]
 
 # create new project entry in DB
-@app.post("/projects", response_model=ProjectResponse, status_code=201)
+@projects.post("/projects", response_model=ProjectResponse, status_code=201)
 async def create_project(project: ProjectCreate):
     """Create a new project entry."""
     logger.info(f"Creating project: {project.name}")
@@ -82,12 +112,12 @@ async def create_project(project: ProjectCreate):
         return new_project.model_dump()
     except UniqueViolationError:
         raise name_taken()
-    except Exception as e:
-        logger.error(f"Error creating project: {e}")
+    except Exception:
+        logger.exception("Error creating project")
         raise HTTPException(status_code=500, detail="Database Error")
 
 # fetch a single project
-@app.get("/projects/{project_id}", response_model=ProjectResponse)
+@projects.get("/projects/{project_id}", response_model=ProjectResponse)
 async def get_project(project_id: ProjectId):
     project = await db.project.find_unique(where={'id': project_id})
     if project is None:
@@ -95,7 +125,7 @@ async def get_project(project_id: ProjectId):
     return project.model_dump()
 
 # change some fields of a project
-@app.patch("/projects/{project_id}", response_model=ProjectResponse)
+@projects.patch("/projects/{project_id}", response_model=ProjectResponse)
 async def update_project(project_id: ProjectId, changes: ProjectUpdate):
     data = changes.model_dump(exclude_unset=True)
     if not data:
@@ -109,7 +139,14 @@ async def update_project(project_id: ProjectId, changes: ProjectUpdate):
     return project.model_dump()
 
 # remove a project
-@app.delete("/projects/{project_id}", status_code=204)
+@projects.delete("/projects/{project_id}", status_code=204)
 async def delete_project(project_id: ProjectId):
     if await db.project.delete(where={'id': project_id}) is None:
         raise not_found()
+
+app.include_router(projects)
+
+# liveness check without a key; does not touch the database
+@app.get("/health")
+async def health():
+    return {"status": "ok"}

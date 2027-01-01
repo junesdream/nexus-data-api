@@ -37,3 +37,22 @@ jobs:
 
     - name: Tests
       run: python -m pytest -v
+
+    - name: Smoke test
+      env:
+        DATABASE_URL: file:${{ runner.temp }}/smoke.db
+      run: |
+        python -m prisma db push --skip-generate --schema=prisma/schema.prisma
+
+        # without API_KEY the server must exit with an error (124 would mean it kept running)
+        status=0
+        env -u API_KEY timeout 20 uvicorn main:app || status=$?
+        test "$status" -ne 0 && test "$status" -ne 124
+
+        # a random key for this run only, nothing is stored in the repository
+        export API_KEY=$(openssl rand -hex 32)
+        uvicorn main:app --port 8000 &
+        trap "kill $!" EXIT
+        curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/health
+        test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/projects)" = 401
+        curl -fsS -H "X-API-Key: $API_KEY" http://127.0.0.1:8000/projects

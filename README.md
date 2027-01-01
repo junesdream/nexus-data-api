@@ -1,6 +1,6 @@
 # 🤖 nexus-data-api
 
-A small HTTP API built with FastAPI and Prisma Client Python that **creates, reads, updates and deletes projects** in a SQLite database. There is no authentication.
+A small HTTP API built with FastAPI and Prisma Client Python that **creates, reads, updates and deletes projects** in a SQLite database. The project endpoints require an API key.
 
 [![Python CI](https://github.com/junesdream/nexus-data-api/actions/workflows/ci.yml/badge.svg)](https://github.com/junesdream/nexus-data-api/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.11-blue)
@@ -41,7 +41,15 @@ prisma db push
 
 For a database created before `name` became unique, see [Upgrading an existing database](#upgrading-an-existing-database).
 
-### 3. Start the application
+### 3. Set the API key
+The app reads the key from the environment variable `API_KEY` and does not start if it is unset or empty. Generate one and keep it out of the code and out of Git:
+```bash
+export API_KEY="$(openssl rand -hex 32)"
+```
+
+Alternatively add an `API_KEY="..."` line to `.env`, which Prisma loads on import. `.env` is listed in `.gitignore` and `.dockerignore`. The `curl` examples below expect `API_KEY` in your shell.
+
+### 4. Start the application
 ```bash
 uvicorn main:app --reload
 ```
@@ -52,8 +60,10 @@ The API then listens on `http://localhost:8000`.
 
 ```bash
 docker build -t nexus-data-api .
-docker run -p 8000:8000 -v nexus-data:/app/data nexus-data-api
+docker run -p 8000:8000 -e API_KEY -v nexus-data:/app/data nexus-data-api
 ```
+
+`-e API_KEY` passes the variable from your shell into the container. Without it the container exits.
 
 The container creates or updates the tables on start. If a schema change would drop data, it exits with an error instead. The database is stored at `file:/app/data/nexus.db`; override it with `-e DATABASE_URL=file:/path/to/file.db` and mount a volume at that directory.
 
@@ -79,6 +89,20 @@ Until the upgrade has run, a locally started API does **not** reject duplicate n
 
 ## 📡 Endpoints
 
+### Authentication
+
+Every `/projects` endpoint requires the header `X-API-Key`. A missing or wrong key returns `401` with `{"detail":"Invalid or missing API key"}`. In `/docs`, enter the key with the **Authorize** button.
+
+The key travels in clear text over plain HTTP, so use HTTPS for anything beyond your own machine.
+
+### `GET /health`: check that the app runs
+
+No key needed. Returns `200` with `{"status":"ok"}`. It does not check the database.
+
+```bash
+curl http://localhost:8000/health
+```
+
 A project has these fields:
 
 | Field | Type | Set by |
@@ -92,7 +116,7 @@ A project has these fields:
 ### `GET /projects`: list all projects
 
 ```bash
-curl http://localhost:8000/projects
+curl -H "X-API-Key: $API_KEY" http://localhost:8000/projects
 ```
 
 `200 OK`, an empty database returns `[]`:
@@ -106,7 +130,7 @@ curl http://localhost:8000/projects
 ### `POST /projects`: create a project
 
 ```bash
-curl -X POST http://localhost:8000/projects \
+curl -X POST -H "X-API-Key: $API_KEY" http://localhost:8000/projects \
   -H "Content-Type: application/json" \
   -d '{"name": "Nexus", "description": "Data API"}'
 ```
@@ -118,14 +142,14 @@ curl -X POST http://localhost:8000/projects \
 
 Without a description:
 ```bash
-curl -X POST http://localhost:8000/projects \
+curl -X POST -H "X-API-Key: $API_KEY" http://localhost:8000/projects \
   -H "Content-Type: application/json" \
   -d '{"name": "Nexus"}'
 ```
 
 Invalid input, for example an empty name:
 ```bash
-curl -X POST http://localhost:8000/projects \
+curl -X POST -H "X-API-Key: $API_KEY" http://localhost:8000/projects \
   -H "Content-Type: application/json" \
   -d '{"name": ""}'
 ```
@@ -144,7 +168,7 @@ curl -X POST http://localhost:8000/projects \
 ### `GET /projects/{id}`: read one project
 
 ```bash
-curl http://localhost:8000/projects/1
+curl -H "X-API-Key: $API_KEY" http://localhost:8000/projects/1
 ```
 
 `200 OK` with the project.
@@ -152,7 +176,7 @@ curl http://localhost:8000/projects/1
 ### `PATCH /projects/{id}`: change a project
 
 ```bash
-curl -X PATCH http://localhost:8000/projects/1 \
+curl -X PATCH -H "X-API-Key: $API_KEY" http://localhost:8000/projects/1 \
   -H "Content-Type: application/json" \
   -d '{"status": "archived"}'
 ```
@@ -167,7 +191,7 @@ curl -X PATCH http://localhost:8000/projects/1 \
 ### `DELETE /projects/{id}`: delete a project
 
 ```bash
-curl -X DELETE http://localhost:8000/projects/1
+curl -X DELETE -H "X-API-Key: $API_KEY" http://localhost:8000/projects/1
 ```
 
 `204 No Content` with an empty body.
@@ -191,9 +215,9 @@ Browser views: `http://localhost:8000/docs` and `http://localhost:8000/redoc`.
 ## 🚫 What the API cannot do
 
 - `PUT` or `DELETE` on `/projects` returns `405`.
-- No authentication: anyone who can reach the port can read, change and delete projects.
+- One shared key: no users, roles or rate limiting. `/health`, `/docs`, `/redoc` and `/openapi.json` are public.
 - No CORS headers, so browser apps on another origin cannot call it.
-- No health check endpoint (`/health` and `/` return `404`).
+- `/` returns `404`.
 
 ---
 
@@ -206,7 +230,7 @@ python -m pytest
 
 Run this after `prisma generate` (or `prisma db push`). Each test uses its own temporary database.
 
-The GitHub Actions workflow installs dependencies, generates the Prisma client, runs a flake8 check for syntax errors and undefined names, and runs the tests. It does not deploy anything.
+The GitHub Actions workflow installs dependencies, generates the Prisma client, runs a flake8 check for syntax errors and undefined names, runs the tests, and smoke-tests a started server with a random key. It needs no repository secret and does not deploy anything.
 
 ---
 
@@ -238,6 +262,7 @@ AI Systems • Software Development • Electronic Music
 
 - Create, list, read, update and delete projects, including input validation
 - Unique names
+- API key protection for `/projects`, health check
 - `/docs`, `/redoc`, `/openapi.json`
 - SQLite persistence in Docker across container re-creation
 
@@ -245,6 +270,6 @@ AI Systems • Software Development • Electronic Music
 
 - Pagination, filtering, sorting
 - Trimmed names, length limits, a fixed set of `status` values
-- Authentication, CORS, health check
+- User accounts, rate limiting, CORS
 - Migrations (schema changes are applied with `db push`)
 - Pinned dependency versions
